@@ -1,0 +1,344 @@
+// ===================== API CONFIG =====================
+const API_BASE = "/api";
+
+// ===================== STATE =====================
+let apiServices = [];
+let currentUser = null;
+let cart = [];
+let selectedPackage = null;
+let currentService = null;
+let isLoginMode = true;
+let currentFilter = 'all';
+let exchangeRate = 14500;
+
+const ADMIN_PHONE = "963932152137";
+
+// Fallback services (if API fails)
+const fallbackServices = [/* ... نفس البيانات القديمة ... */];
+
+// ===================== API FUNCTIONS =====================
+async function fetchServicesFromAPI() {
+    try {
+        updateApiStatus('loading', 'جاري الاتصال...');
+        const response = await fetch(`${API_BASE}/get-services`);
+        const data = await response.json();
+        
+        if (data.success && data.services && data.services.length > 0) {
+            apiServices = data.services;
+            exchangeRate = data.exchangeRate || 14500;
+            
+            document.getElementById('rateBadge').style.display = 'flex';
+            document.getElementById('rateText').textContent = `1$ = ${formatMoney(exchangeRate)} ل.س (+3%)`;
+            document.getElementById('statServices').textContent = data.count;
+            
+            renderServices(currentFilter);
+            updateApiStatus('online', `متصل - ${data.count} خدمة`);
+            showToast(`تم تحميل ${data.count} خدمة من شمس ستور!`, 'success');
+        } else {
+            throw new Error('No services returned');
+        }
+    } catch (error) {
+        console.error("API Error:", error);
+        apiServices = fallbackServices;
+        renderServices(currentFilter);
+        updateApiStatus('offline', 'وضع عدم الاتصال');
+        showToast('تعذر الاتصال بشمس ستور - استخدام البيانات المحلية', 'warning');
+    } finally {
+        document.getElementById('loadingOverlay').classList.add('hidden');
+    }
+}
+
+function updateApiStatus(status, text) {
+    const badge = document.getElementById('apiStatus');
+    const badgeText = document.getElementById('apiStatusText');
+    badgeText.textContent = text;
+    badge.className = 'api-status ' + status;
+}
+
+// ===================== RENDER SERVICES =====================
+function renderServices(filter = 'all') {
+    const grid = document.getElementById('servicesGrid');
+    const servicesToRender = apiServices.length > 0 ? apiServices : fallbackServices;
+    const filtered = filter === 'all' ? servicesToRender : servicesToRender.filter(s => s.category === filter);
+
+    if (filtered.length === 0) {
+        grid.innerHTML = '<div style="text-align:center;padding:60px;color:var(--text-muted);grid-column:1/-1;"><i class="fas fa-box-open" style="font-size:48px;margin-bottom:20px;"></i><h3>لا توجد خدمات متاحة</h3></div>';
+        return;
+    }
+
+    grid.innerHTML = filtered.map((s, idx) => `
+        <div class="service-card ${s.available === false ? 'unavailable' : ''} animate-fade-up delay-${(idx % 6) + 1}">
+            <div class="service-img-container">
+                <img src="${s.image}" alt="${s.name}" class="service-img" loading="lazy" onerror="this.src='https://images.unsplash.com/photo-1550745165-9bc0b252726f?w=400&h=200&fit=crop'">
+                ${s.badge ? `<div class="service-badge ${s.available === false ? 'unavailable' : ''}">${s.badge}</div>` : ''}
+                <div class="service-icon-float"><i class="${s.icon}"></i></div>
+            </div>
+            <div class="service-content">
+                <h3>${s.name}</h3>
+                <p>${s.desc}</p>
+                <div class="service-tags">
+                    ${s.tags.map(t => `<span class="service-tag ${s.available === false ? 'unavailable' : ''}">${t}</span>`).join('')}
+                </div>
+                <div class="service-price-row">
+                    <div class="service-price">
+                        ${formatMoney(s.price)} <span>ل.س</span>
+                    </div>
+                    <div class="service-delivery">
+                        <i class="fas fa-check-circle"></i>
+                        <span>${s.delivery}</span>
+                    </div>
+                </div>
+                <button class="service-btn" ${s.available === false ? 'disabled' : ''} onclick="openOrderModal(${s.id}, '${s.name.replace(/'/g, "\\'")}', ${s.price}, '${s.productType || 'amount'}', ${s.qtyMin || 1}, ${s.qtyMax || 1}, '${(s.params || []).join(',')}')">
+                    <i class="fas fa-cart-plus"></i> ${s.available === false ? 'غير متاح' : 'اطلب الآن'}
+                </button>
+            </div>
+        </div>
+    `).join('');
+}
+
+// ===================== ORDER MODAL =====================
+function openOrderModal(serviceId, serviceName, servicePrice, productType, qtyMin, qtyMax, paramsStr) {
+    if (!currentUser) {
+        showToast('الرجاء تسجيل الدخول أولاً', 'warning');
+        document.getElementById('authOverlay').style.display = 'flex';
+        return;
+    }
+
+    currentService = {
+        id: serviceId,
+        name: serviceName,
+        price: servicePrice,
+        productType: productType,
+        qtyMin: qtyMin,
+        qtyMax: qtyMax,
+        params: paramsStr ? paramsStr.split(',') : []
+    };
+
+    document.getElementById('modalTitle').innerHTML = `<i class="fas fa-shopping-bag"></i> ${serviceName}`;
+    document.getElementById('orderServiceName').value = serviceName;
+
+    // Clear previous dynamic params
+    document.querySelectorAll('.dynamic-param').forEach(el => el.remove());
+
+    const pkgContainer = document.getElementById('packageOptions');
+    if (productType === 'amount') {
+        pkgContainer.innerHTML = `
+            <div class="form-group dynamic-param" style="grid-column: 1 / -1; text-align: center;">
+                <label style="margin-bottom: 10px; display: block;">الكمية (من ${qtyMin} إلى ${qtyMax})</label>
+                <input type="number" id="orderQty" value="${qtyMin}" min="${qtyMin}" max="${qtyMax}" 
+                    style="width: 150px; text-align: center; font-size: 20px; font-weight: 800;" 
+                    onchange="updateOrderPrice()">
+            </div>
+        `;
+        selectedPackage = { name: "كمية مخصصة", price: servicePrice, qty: qtyMin };
+    } else {
+        pkgContainer.innerHTML = `
+            <div class="package-option selected dynamic-param" style="grid-column: 1 / -1;">
+                <div class="pkg-name">الخدمة الأساسية</div>
+                <div class="pkg-price">${formatMoney(servicePrice)} ل.س</div>
+            </div>
+        `;
+        selectedPackage = { name: "الخدمة الأساسية", price: servicePrice, qty: 1 };
+    }
+
+    // Dynamic params fields
+    const params = currentService.params;
+    const modalBox = document.querySelector('#orderModal .modal-box');
+    const notesGroup = document.getElementById('orderNotes').closest('.form-group');
+    
+    if (params.length > 0) {
+        params.forEach((param, idx) => {
+            const div = document.createElement('div');
+            div.className = 'form-group dynamic-param';
+            div.innerHTML = `
+                <label>${param}</label>
+                <input type="text" id="param_${idx}" placeholder="أدخل ${param}" data-param-name="${param}">
+            `;
+            modalBox.insertBefore(div, notesGroup);
+        });
+    } else {
+        const div = document.createElement('div');
+        div.className = 'form-group dynamic-param';
+        div.innerHTML = `
+            <label>الرقم أو الحساب المطلوب</label>
+            <input type="text" id="orderAccount" placeholder="أدخل الرقم أو اسم المستخدم">
+        `;
+        modalBox.insertBefore(div, notesGroup);
+    }
+
+    document.getElementById('orderNotes').value = '';
+    updateOrderPrice();
+    document.getElementById('orderModal').style.display = 'flex';
+}
+
+function updateOrderPrice() {
+    if (!currentService) return;
+    
+    let qty = 1;
+    const qtyInput = document.getElementById('orderQty');
+    if (qtyInput) {
+        qty = parseInt(qtyInput.value) || 1;
+        if (qty < currentService.qtyMin) qty = currentService.qtyMin;
+        if (qty > currentService.qtyMax) qty = currentService.qtyMax;
+        qtyInput.value = qty;
+    }
+    
+    const totalPrice = currentService.price * qty;
+    selectedPackage.qty = qty;
+    selectedPackage.price = totalPrice;
+    
+    document.getElementById('orderPrice').value = formatMoney(totalPrice) + ' ل.س';
+}
+
+function closeOrderModal() {
+    document.getElementById('orderModal').style.display = 'none';
+    document.querySelectorAll('.dynamic-param').forEach(el => el.remove());
+}
+
+// ===================== SUBMIT ORDER TO API =====================
+async function submitOrder() {
+    let account = '';
+    const params = {};
+    
+    if (currentService.params && currentService.params.length > 0) {
+        currentService.params.forEach((paramName, idx) => {
+            const input = document.getElementById(`param_${idx}`);
+            if (input) {
+                params[paramName] = input.value.trim();
+                if (idx === 0) account = input.value.trim();
+            }
+        });
+    } else {
+        const accInput = document.getElementById('orderAccount');
+        if (accInput) account = accInput.value.trim();
+    }
+    
+    const notes = document.getElementById('orderNotes').value.trim();
+    const qty = selectedPackage.qty || 1;
+
+    if (!account) {
+        showToast('الرجاء إدخال البيانات المطلوبة', 'error');
+        return;
+    }
+
+    if (selectedPackage.price > 0 && currentUser.balance < selectedPackage.price) {
+        showToast('رصيدك غير كافٍ! رصيدك الحالي: ' + formatMoney(currentUser.balance) + ' ل.س', 'error');
+        return;
+    }
+
+    showToast('جاري تنفيذ الطلب في شمس ستور...', 'warning');
+    document.querySelector('#orderModal .btn-modal-primary').disabled = true;
+
+    try {
+        const response = await fetch(`${API_BASE}/submit-order`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                productId: currentService.id,
+                qty: qty,
+                playerId: account,
+                customerEmail: currentUser.email,
+                customerName: currentUser.name,
+                notes: notes,
+                userBalance: currentUser.balance
+            })
+        });
+
+        const result = await response.json();
+        document.querySelector('#orderModal .btn-modal-primary').disabled = false;
+
+        if (!response.ok || !result.success) {
+            showToast(result.error || 'فشل في تنفيذ الطلب', 'error');
+            return;
+        }
+
+        // Deduct balance
+        currentUser.balance -= selectedPackage.price;
+        
+        const users = JSON.parse(localStorage.getItem('zainstore_users') || '[]');
+        const userIdx = users.findIndex(u => u.email === currentUser.email);
+        if (userIdx !== -1) {
+            users[userIdx].balance = currentUser.balance;
+            localStorage.setItem('zainstore_users', JSON.stringify(users));
+        }
+        localStorage.setItem('zainstore_user', JSON.stringify(currentUser));
+
+        // Add to cart
+        const order = {
+            id: result.order.orderId,
+            service: currentService.name,
+            package: selectedPackage.name,
+            price: selectedPackage.price,
+            account: account,
+            notes: notes,
+            qty: qty,
+            userId: currentUser.id,
+            userEmail: currentUser.email,
+            userName: currentUser.name,
+            status: result.order.status,
+            shamsOrderId: result.order.orderId,
+            createdAt: new Date().toLocaleString('ar-SY')
+        };
+        
+        cart.push(order);
+        updateCartUI();
+        closeOrderModal();
+        
+        showToast(`تم تنفيذ الطلب بنجاح! رقم الطلب: ${result.order.orderId}`, 'success');
+        updateUI();
+
+        // WhatsApp notification
+        const adminMessage = `🛒 *طلب جديد - متجر الزين* %0A%0A` +
+            `📦 المنتج: ${currentService.name}%0A` +
+            `🔢 الكمية: ${qty}%0A` +
+            `👤 الحساب: ${account}%0A` +
+            `💰 السعر: ${formatMoney(selectedPackage.price)} ل.س%0A` +
+            `📋 رقم الطلب شمس ستور: ${result.order.orderId}%0A` +
+            `📊 الحالة: ${result.order.status}%0A` +
+            `⏰ الوقت: ${new Date().toLocaleString('ar-SY')}%0A` +
+            `👤 العميل: ${currentUser.name}`;
+        
+        window.open(`https://wa.me/${ADMIN_PHONE}?text=${adminMessage}`, '_blank');
+
+    } catch (error) {
+        console.error("Order error:", error);
+        document.querySelector('#orderModal .btn-modal-primary').disabled = false;
+        showToast('خطأ في الاتصال بالخادم', 'error');
+    }
+}
+
+// ===================== INIT =====================
+document.addEventListener('DOMContentLoaded', function() {
+    createParticles();
+    initAuth();
+    initScrollReveal();
+    initHeaderScroll();
+    checkAutoRecharge();
+    
+    // Fetch services from Shams Store API
+    fetchServicesFromAPI();
+
+    if (currentUser) {
+        showAdminButton();
+    }
+
+    document.addEventListener('keydown', function(e) {
+        if (e.key === 'Escape') {
+            closeOrderModal();
+            closeRechargeModal();
+            if (document.getElementById('cartSidebar').classList.contains('open')) {
+                toggleCart();
+            }
+        }
+    });
+
+    document.querySelectorAll('a[href^="#"]').forEach(anchor => {
+        anchor.addEventListener('click', function(e) {
+            e.preventDefault();
+            const target = document.querySelector(this.getAttribute('href'));
+            if (target) {
+                target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        });
+    });
+});
